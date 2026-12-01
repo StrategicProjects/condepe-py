@@ -81,7 +81,7 @@ def cache_dir() -> Path:
 # linha, os itens de primeiro nível que ele gravou na pasta (`catalogo.json`,
 # a pasta de cada versão, `malha`): a pasta pode ter outros conteúdos.
 _MARKER = ".condepe-cache"
-_COMPONENT = re.compile(r"^(?!\.{1,2}$)[^/\\\x00-\x1f]+$")
+_COMPONENT = re.compile(r"^(?!\.{1,2}$)[^/\\*?\[\x00-\x1f]+$")
 
 
 def _is_component(name: object) -> bool:
@@ -139,25 +139,65 @@ def _adopt(root: Path) -> list[str] | None:
     """
     if root.resolve() != Path(user_cache_dir("condepe")).resolve() or not root.exists():
         return None
-    itens = [p.name for p in root.iterdir() if p.name != _MARKER]
+    # Só o que as versões anteriores gravavam: o catálogo, a malha e as pastas
+    # com nome de versão do catálogo.
+    itens = [
+        p.name
+        for p in root.iterdir()
+        if p.name in ("catalogo.json", "malha") or _is_version(p.name)
+    ]
     _write_registry(root, itens)
     return itens
 
 
-def register(name: str) -> None:
-    """Registra um item de primeiro nível como criado pelo pacote."""
+def _is_version(name: str) -> bool:
+    """Nome de versão do catálogo (``AAAA-MM-DD_HHMMSS``): ordena no tempo."""
+    return bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{6}", name))
+
+
+def register(name: str, folder: bool = True) -> None:
+    """Cria (se preciso) um item de primeiro nível e o registra como do pacote.
+
+    Uma pasta que já existia sem estar no registro não é do pacote, mesmo com
+    o nome de uma versão ou ``malha``: ele pode ler e gravar arquivos lá, mas
+    não a registra, e por isso nunca a apaga. ``folder=False`` é para um
+    arquivo que o pacote sempre regrava por inteiro (``catalogo.json``).
+    """
     root = cache_dir()
     root.mkdir(parents=True, exist_ok=True)
     atuais = _registry(root)
     if atuais is None:
         atuais = _adopt(root) or []
-    if name not in atuais:
-        _write_registry(root, [*atuais, name])
+    if name in atuais:
+        return
+    if folder:
+        alvo = root / name
+        if alvo.exists() or alvo.is_symlink():
+            return  # já estava lá, de outra origem: não é nosso
+        alvo.mkdir(parents=True)
+    _write_registry(root, [*(_registry(root) or []), name])
+
+
+def check_contained(dest: Path) -> None:
+    """O destino resolvido fica dentro da pasta de cache?
+
+    A conferência textual dos componentes não vê um link simbólico posto
+    dentro do cache: aqui a pasta do destino é resolvida no sistema de
+    arquivos e comparada com a raiz.
+    """
+    raiz = cache_dir().resolve()
+    pasta = dest.parent.resolve()
+    if pasta != raiz and raiz not in pasta.parents:
+        raise IntegrityError(
+            f"{dest} resolve para fora da pasta de cache: há um link dentro do cache "
+            "apontando para outro lugar. Nada foi gravado."
+        )
 
 
 def write_atomic(raw: bytes, dest: Path) -> None:
     """Grava num temporário de nome único na mesma pasta e troca pelo destino."""
     dest.parent.mkdir(parents=True, exist_ok=True)
+    check_contained(dest)
     fd, tmp = tempfile.mkstemp(prefix=".condepe-tmp-", dir=dest.parent)
     try:
         with os.fdopen(fd, "wb") as f:
@@ -168,15 +208,35 @@ def write_atomic(raw: bytes, dest: Path) -> None:
         raise
 
 
-def read_json(path: Path, campos: tuple[str, ...]) -> dict[str, Any] | None:
-    """Um JSON do cache; ausente, truncado ou sem os campos esperados vale ``None``."""
+def read_json(path: Path, valido: Any) -> dict[str, Any] | None:
+    """Um JSON do cache; ausente, truncado ou de estrutura inválida vale ``None``."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(data, dict) or any(c not in data for c in campos):
-        return None
-    return data
+    return data if valido(data) else None
+
+
+def valid_catalog(x: Any) -> bool:
+    """O catálogo tem a estrutura que o pacote lê?
+
+    A mesma conferência vale para o que chega da rede e para o que está no
+    cache: ``versao`` é um texto, e cada fonte e cada referência é um objeto
+    com identificador.
+    """
+
+    def com_id(itens: Any, campo: str) -> bool:
+        return isinstance(itens, list) and all(
+            isinstance(i, dict) and isinstance(i.get(campo), str) for i in itens
+        )
+
+    return (
+        isinstance(x, dict)
+        and isinstance(x.get("versao"), str)
+        and bool(x["versao"])
+        and com_id(x.get("fontes"), "id_fonte")
+        and (x.get("referencias") is None or com_id(x["referencias"], "id"))
+    )
 
 
 def is_fresh(path: Path) -> bool:
@@ -211,9 +271,17 @@ def clear_cache() -> Path:
             stacklevel=2,
         )
         return d
-    for nome in registro:
-        if _is_component(nome):
-            _remove(d / nome)
+    sobrou = _remove_items(d, registro)
+    if sobrou:
+        # O que não saiu continua registrado: uma nova tentativa ainda o alcança.
+        _write_registry(d, sobrou)
+        warnings.warn(
+            f"Não foi possível apagar do cache: {', '.join(sobrou)} (arquivo em uso ou sem "
+            "permissão de escrita).",
+            CondepeWarning,
+            stacklevel=2,
+        )
+        return d
     (d / _MARKER).unlink(missing_ok=True)
     if not any(d.iterdir()):  # a pasta só sai se ficou vazia: o resto não é do pacote
         d.rmdir()
@@ -221,11 +289,19 @@ def clear_cache() -> Path:
     return d
 
 
-def _remove(p: Path) -> None:
-    if p.is_dir() and not p.is_symlink():
-        shutil.rmtree(p, ignore_errors=True)
-    else:
-        p.unlink(missing_ok=True)
+def _remove_items(root: Path, itens: list[str]) -> list[str]:
+    """Apaga itens registrados e devolve os que continuam no disco."""
+    itens = [n for n in itens if _is_component(n)]
+    for nome in itens:
+        p = root / nome
+        try:
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                p.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return [n for n in itens if (root / n).exists() or (root / n).is_symlink()]
 
 
 def _get(url: str) -> bytes:
@@ -284,11 +360,14 @@ def fetch(path: str, version: str | None = None) -> bytes:
 def catalog_json(refresh: bool = False) -> dict[str, Any]:
     """The published catalogue, from the disk cache when recent enough."""
     path = cache_dir() / "catalogo.json"
-    campos = ("versao", "fontes")
+    campos = valid_catalog
     if not refresh and is_fresh(path):
         # Um catálogo truncado no cache vale como ausente: é baixado de novo.
         cached = read_json(path, campos)
         if cached is not None:
+            # Um catálogo válido nesse nome é do pacote, também o de versões
+            # anteriores, que não tinham registro.
+            register("catalogo.json", folder=False)
             return cached
     try:
         raw = fetch("catalogo.json")
@@ -304,9 +383,10 @@ def catalog_json(refresh: bool = False) -> dict[str, Any]:
         data = json.loads(raw)
     except ValueError:
         data = None
-    if not isinstance(data, dict) or "versao" not in data or "fontes" not in data:
+    if not valid_catalog(data):
+        # Nada é gravado: a cópia válida que houver no cache continua lá.
         raise CondepeError("Unexpected catalogue format (no `versao`/`fontes`).")
-    register("catalogo.json")
+    register("catalogo.json", folder=False)
     write_atomic(raw, path)
     return data
 
@@ -317,9 +397,13 @@ def cached_file(path: str, sha256: str, version: str, refresh: bool = False) -> 
     safe_rel(path, "file path")
     dest = cache_dir() / version / path
     if not refresh and dest.exists() and _sha256(dest.read_bytes()) == sha256:
-        register(version)
         return dest
-    raw = fetch(path)
+    try:
+        raw = fetch(path)
+    except HttpError:
+        # O arquivo pode ter saído de `atual/` numa publicação posterior: a
+        # árvore da própria versão é imutável e é tentada antes de desistir.
+        raw = fetch(path, version=version)
     got = _sha256(raw)
     if got != sha256:
         # The current tree moved on since this catalogue was cached (a new
@@ -348,12 +432,15 @@ def _prune_old_versions(keep: str) -> None:
     """
     root = cache_dir()
     registro = _registry(root) or []
-    velhas = [n for n in registro if n not in (keep, "malha", "catalogo.json") and _is_component(n)]
+    # Só o que o pacote registrou e só versões ANTERIORES à corrente (o nome
+    # ordena no tempo): uma sessão ainda no catálogo antigo não apaga a versão
+    # nova que outra acabou de baixar.
+    velhas = [n for n in registro if _is_version(n) and _is_version(keep) and n < keep]
     if not velhas:
         return
-    for nome in velhas:  # só o que o pacote registrou: a pasta pode ter outros conteúdos
-        _remove(root / nome)
-    _write_registry(root, [n for n in registro if n not in velhas])
+    sobrou = _remove_items(root, velhas)
+    saiu = [n for n in velhas if n not in sobrou]
+    _write_registry(root, [n for n in (_registry(root) or []) if n not in saiu])
 
 
 def _sha256(raw: bytes) -> str:

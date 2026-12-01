@@ -142,3 +142,43 @@ def test_cached_mesh_works_offline(monkeypatch):
 def test_no_network_and_no_cached_mesh_is_an_http_error():
     with pytest.raises(condepe.HttpError):
         condepe.condepe_geometry()
+
+
+@responses.activate
+def test_a_new_manifest_is_only_promoted_once_its_mesh_is_cached():
+    _servir()
+    a = condepe.condepe_geometry()
+    responses.reset()
+    manifesto_b = {
+        "corrente": "2099-v9",
+        "versoes": [
+            {
+                "id": "2099-v9",
+                "formatos": [{"tipo": "geojson", "arquivo": "b.geojson", "sha256": "a" * 64}],
+            }
+        ],
+    }
+    responses.add(responses.GET, f"{MALHA_URL}/manifest.json", json=manifesto_b)
+    responses.add(responses.GET, f"{MALHA_URL}/2099-v9/b.geojson", status=503)
+    b = condepe.condepe_geometry(refresh=True)  # a malha da edição nova não baixa
+    assert b.attrs["version"] == "2025-v3" and len(b) == len(a)
+    responses.reset()  # sem rede: o manifesto guardado continua sendo o da edição A
+    assert condepe.condepe_geometry().attrs["version"] == "2025-v3"
+
+
+@responses.activate
+def test_add_geometry_keeps_the_data_version_for_the_citation():
+    _servir()
+    dados = pd.DataFrame(
+        {
+            "cd_municipio_ibge": ["2611606"],
+            "id_fonte": ["f"],
+            "fonte_original": ["IBGE"],
+            "valor": [1.0],
+        }
+    )
+    dados.attrs["version"] = "2026-11-05_171049"
+    mp = condepe.condepe_add_geometry(dados, how="inner")
+    assert mp.attrs["version"] == "2026-11-05_171049"
+    assert mp.attrs["geometry_version"] == "2025-v3"
+    assert "2026-11-05_171049" in condepe.condepe_cite(mp).iloc[0]

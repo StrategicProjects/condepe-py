@@ -149,86 +149,134 @@ def _sha256(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def _manifesto_malha(refresh: bool) -> dict[str, Any]:
-    """O manifesto da malha, do cache quando recente.
-
-    Como o catálogo: vale por 6 horas e, sem rede, a cópia em disco continua
-    valendo, qualquer que seja a idade — a edição que ela aponta é imutável.
-    """
-    path = _client.cache_dir() / "malha" / "manifest.json"
-    campos = ("versoes",)
-    if not refresh and _client.is_fresh(path):
-        m = _client.read_json(path, campos)
-        if m is not None:
-            return m
-    try:
-        raw = _client._get(f"{MALHA_URL}/manifest.json")
-    except _client.HttpError:
-        m = _client.read_json(path, campos)
-        if m is None:
-            raise
-        _msg.step(
-            f"Sem rede: usando a malha em cache (edição {m.get('corrente') or m.get('atual')})."
-        )
-        return m
-    try:
-        m = json.loads(raw)
-    except ValueError:
-        m = None
-    if not isinstance(m, dict) or "versoes" not in m:
-        raise _client.CondepeError("Formato inesperado do manifesto da malha (sem `versoes`).")
-    _client.register("malha")
-    _client.write_atomic(raw, path)
-    return m
-
-
 def _conferir_malha_ibge(raw: bytes) -> None:
     """A resposta só entra no cache se for um GeoJSON com os 185 municípios de PE."""
     try:
         gj = json.loads(raw)
         cods = [str(f["properties"]["codarea"]) for f in gj["features"]]
+        poligonos = all(
+            f["geometry"]["type"] in ("Polygon", "MultiPolygon") and f["geometry"]["coordinates"]
+            for f in gj["features"]
+        )
     except (ValueError, KeyError, TypeError):
-        cods = []
-    if (
-        len(set(cods)) != 185
-        or len(cods) != 185
-        or any(not (c.isdigit() and len(c) == 7 and c.startswith("26")) for c in cods)
-    ):
+        cods, poligonos = [], False
+    # Os 185 códigos são os da tabela que vai com o pacote, não quaisquer 185.
+    esperados = set(_regions_bundled()["cd_municipio_ibge"])
+    if len(cods) != len(set(cods)) or set(cods) != esperados or not poligonos:
         raise _client.IntegrityError(
             "A API de malhas do IBGE não devolveu os 185 municípios de Pernambuco; nada foi "
             "gravado no cache. Tente de novo mais tarde ou use source='condepe'."
         )
 
 
-def _malha_condepe(refresh: bool) -> gpd.GeoDataFrame:
-    gpd = _gpd()
-    manifesto = _manifesto_malha(refresh)
-    # `corrente` é a edição padronizada (cd_municipio_ibge, nm_municipio); o
-    # manifesto antigo só tem `atual`, com as colunas de origem (cod_munici).
-    atual = manifesto.get("corrente") or manifesto["atual"]
-    versao = next((v for v in manifesto["versoes"] if v.get("id") == atual), None)
-    arq = next((f for f in (versao or {}).get("formatos", []) if f.get("tipo") == "geojson"), None)
-    if arq is None:
-        raise _client.CondepeError(f"O manifesto da malha não traz o GeoJSON da edição {atual}.")
+def _edicao(manifesto: Any) -> dict[str, str] | None:
+    """A edição corrente de um manifesto e o seu GeoJSON, ou ``None``.
+
+    ``corrente`` é a edição padronizada (cd_municipio_ibge, nm_municipio); o
+    manifesto antigo só tem ``atual``, com as colunas de origem (cod_munici).
+    """
+    if not isinstance(manifesto, dict) or not isinstance(manifesto.get("versoes"), list):
+        return None
+    edicao = manifesto.get("corrente") or manifesto.get("atual")
+    versao = next(
+        (v for v in manifesto["versoes"] if isinstance(v, dict) and v.get("id") == edicao), None
+    )
+    arq = next(
+        (
+            f
+            for f in (versao or {}).get("formatos") or []
+            if isinstance(f, dict) and f.get("tipo") == "geojson"
+        ),
+        None,
+    )
+    if not isinstance(edicao, str) or arq is None:
+        return None
+    if not isinstance(arq.get("arquivo"), str) or not isinstance(arq.get("sha256"), str):
+        return None
+    return {"edicao": edicao, "arquivo": arq["arquivo"], "sha256": arq["sha256"]}
+
+
+def _manifesto_valido(x: Any) -> bool:
+    return _edicao(x) is not None
+
+
+def _arquivo_malha(manifesto: Any, refresh: bool, offline: bool = False) -> tuple[Any, str] | None:
+    """O GeoJSON da edição do manifesto, conferido e em cache.
+
+    Devolve ``(caminho, edição)``, ou ``None`` quando não há como obtê-lo
+    (``offline``: só o que já está em disco).
+    """
+    ed = _edicao(manifesto)
+    assert ed is not None
     # `edicao` e `arquivo` vêm do manifesto (rede) e viram caminho em disco.
-    _client.safe_rel(atual, "edition", single=True)
-    _client.safe_rel(arq["arquivo"], "file name", single=True)
-    dest = _client.cache_dir() / "malha" / atual / arq["arquivo"]
-    em_cache = dest.exists() and _sha256(dest.read_bytes()) == arq["sha256"]
+    _client.safe_rel(ed["edicao"], "edition", single=True)
+    _client.safe_rel(ed["arquivo"], "file name", single=True)
+    dest = _client.cache_dir() / "malha" / ed["edicao"] / ed["arquivo"]
+    em_cache = dest.exists() and _sha256(dest.read_bytes()) == ed["sha256"]
+    if offline:
+        return (dest, ed["edicao"]) if em_cache else None
     if refresh or not em_cache:
         try:
-            raw = _client._get(f"{MALHA_URL}/{atual}/{arq['arquivo']}")
+            raw = _client._get(f"{MALHA_URL}/{ed['edicao']}/{ed['arquivo']}")
         except _client.HttpError:
             if not em_cache:
-                raise
+                return None
             raw = None  # com a malha conferida em disco, a falta de rede não é falha
         if raw is not None:
-            if _sha256(raw) != arq["sha256"]:
+            if _sha256(raw) != ed["sha256"]:
                 raise _client.IntegrityError(
-                    f"A malha {arq['arquivo']} não confere com o SHA-256 do manifesto."
+                    f"A malha {ed['arquivo']} não confere com o SHA-256 do manifesto."
                 )
             _client.register("malha")
             _client.write_atomic(raw, dest)
+    return dest, ed["edicao"]
+
+
+def _malha_condepe(refresh: bool) -> gpd.GeoDataFrame:
+    """Malha da Condepe: manifesto → GeoJSON da edição corrente.
+
+    O manifesto fica em cache como o catálogo (6 horas). O manifesto novo só
+    substitui o do cache depois de a malha da edição que ele aponta estar
+    baixada e conferida: se o download dela falha, ou sem rede, vale a edição
+    anterior, íntegra em disco.
+    """
+    path = _client.cache_dir() / "malha" / "manifest.json"
+    guardado = _client.read_json(path, _manifesto_valido)
+    recente = _client.is_fresh(path)
+    erro: Exception | None = None
+    local = None
+    tentou = refresh or guardado is None or not recente
+    if tentou:
+        try:
+            raw = _client._get(f"{MALHA_URL}/manifest.json")
+        except _client.HttpError as exc:
+            erro = exc
+        else:
+            try:
+                novo = json.loads(raw)
+            except ValueError:
+                novo = None
+            if not _manifesto_valido(novo):
+                raise _client.CondepeError(
+                    "Formato inesperado do manifesto da malha (sem a edição corrente em GeoJSON)."
+                )
+            local = _arquivo_malha(novo, refresh)
+            if local is not None:
+                _client.register("malha")
+                _client.write_atomic(raw, path)
+            else:
+                erro = _client.HttpError("A malha da edição corrente não pôde ser baixada.")
+    if local is None:
+        local = _arquivo_malha(guardado, False, offline=True) if guardado is not None else None
+        if local is None:
+            raise erro or _client.HttpError("A malha municipal não pôde ser obtida.")
+        if tentou:
+            _msg.step(f"Sem rede: usando a malha em cache (edição {local[1]}).")
+    return _ler_malha(*local)
+
+
+def _ler_malha(dest: Any, edicao: str) -> gpd.GeoDataFrame:
+    gpd = _gpd()
     m = gpd.read_file(io.BytesIO(dest.read_bytes()))
     padronizada = "cd_municipio_ibge" in m.columns
     cd, nm = ("cd_municipio_ibge", "nm_municipio") if padronizada else ("cod_munici", "nom_munici")
@@ -241,7 +289,7 @@ def _malha_condepe(refresh: bool) -> gpd.GeoDataFrame:
         crs=m.crs,
     )
     out = out.sort_values("cd_municipio_ibge").reset_index(drop=True)
-    out.attrs["version"] = atual
+    out.attrs["version"] = edicao
     out.attrs["source"] = "Condepe/Fidem, Malha Municipal de Pernambuco"
     return out
 
@@ -251,6 +299,13 @@ def _malha_ibge(quality: str, refresh: bool) -> gpd.GeoDataFrame:
     from .data import condepe_localities
 
     dest = _client.cache_dir() / "malha" / f"ibge-{quality}.geojson"
+    if dest.exists():
+        # Um arquivo em cache que não passa na conferência (truncado, de outra
+        # resposta) vale como ausente.
+        try:
+            _conferir_malha_ibge(dest.read_bytes())
+        except _client.IntegrityError:
+            dest.unlink(missing_ok=True)
     if refresh or not dest.exists():
         url = (
             f"{IBGE_MALHA_URL}?formato=application/vnd.geo%2Bjson"
@@ -453,8 +508,9 @@ def _geo_reference(id: str, refresh: bool, rotulo: str) -> gpd.GeoDataFrame:
             "as camadas com geometria entraram nos dados abertos em novembro de 2026 "
             "(tente refresh=True)."
         )
-    if not _has_geometry(ref or {}):
-        # recusada antes de qualquer download
+    if _has_geometry(ref or {}) is False:
+        # recusada antes de qualquer download; `None` (catálogo sem a lista de
+        # colunas) segue adiante: o arquivo decide
         raise _client.CondepeError(
             f"{id!r} é uma tabela de referência sem geometria; leia com condepe_reference({id!r})."
         )
@@ -588,7 +644,13 @@ def condepe_add_geometry(
         dados = dados[dados["cd_municipio_ibge"] != "26"].drop(
             columns=["nm_municipio"], errors="ignore"
         )
+    # `version` e `citation` continuam sendo os dos DADOS (é o que
+    # condepe_cite() lê); a edição da malha vai em `geometry_version`.
     attrs = dict(geometry.attrs)
+    attrs["geometry_version"] = attrs.pop("version", None)
+    for k in ("version", "citation", "source"):
+        if k in x.attrs:
+            attrs[k] = x.attrs[k]
     out = geometry.merge(dados, on=chave, how=how)
     out.attrs = attrs
     return out

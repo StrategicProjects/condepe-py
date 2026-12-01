@@ -38,6 +38,31 @@ todas reproduzidas aqui antes de corrigir.
   regiões. Documentado o código `"2600000"` de `bcb_conjuntura` (Brasil como
   referência nacional).
 
+Depois de uma revisão de código da própria 0.1.7, antes de qualquer release:
+
+* O registro do cache ficou mais estrito. Uma pasta que já existia com nome de
+  versão ou `malha` não passa a ser do pacote (ele a usa, mas nunca a apaga);
+  na pasta padrão só são adotados o catálogo, a malha e as pastas com nome de
+  versão. O que não pôde ser apagado continua registrado e é avisado.
+* A limpeza automática só apaga versões **anteriores** à corrente: uma sessão
+  ainda no catálogo antigo não apaga a versão nova que outra acabou de baixar.
+* Um link dentro do cache apontando para fora é recusado (`IntegrityError`).
+* Catálogo e manifesto com estrutura inválida são recusados e não substituem
+  a cópia válida do cache.
+* Um arquivo que saiu de `atual/` numa publicação posterior é lido da árvore
+  imutável da versão.
+* O manifesto novo da malha só substitui o do cache depois de a malha da
+  edição nova estar baixada e conferida; se ela não baixa, vale a anterior.
+* `condepe_add_geometry()` preserva `version` e `citation` dos dados (a edição
+  da malha vai em `attrs["geometry_version"]`): antes, `condepe_cite()` do
+  resultado citava a edição da malha como versão dos dados.
+* `years=float("inf")` dava `OverflowError`; agora é `ValueError`, como os
+  demais anos inválidos.
+* A malha do IBGE é conferida contra os 185 códigos da tabela embutida e
+  precisa ter geometria; um arquivo truncado no cache é baixado de novo.
+* Referência sem a lista de colunas no catálogo volta a ser lida por
+  `condepe_layer()`: o arquivo decide se há geometria.
+
 # condepe 0.1.6
 
 * `condepe_geometry()` passa a ler a edição padronizada da Malha Municipal

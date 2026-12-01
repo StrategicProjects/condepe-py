@@ -50,8 +50,7 @@ def test_prune_does_not_touch_what_the_package_did_not_create():
 def test_superseded_version_is_pruned_and_clear_keeps_to_the_registry():
     notas = _notas()
     d = condepe.condepe_cache_dir()
-    _client.register("2026-10-01_000000")
-    (d / "2026-10-01_000000").mkdir()
+    _client.register("2026-10-01_000000")  # cria e registra a pasta
     _servir(CANON)
     condepe.condepe_data("sidra_populacao_estimada")
     assert not (d / "2026-10-01_000000").exists()
@@ -77,7 +76,12 @@ def test_cache_from_the_previous_release_is_reused():
     n = len(responses.calls)
     assert len(condepe.condepe_data("sidra_populacao_estimada")) == 4
     assert len(responses.calls) == n
-    assert VERSION in _client._registry()
+    # numa pasta escolhida pelo usuário, a pasta que já existia não vira do
+    # pacote: é usada, mas não registrada; o catálogo, que o pacote regrava, sim
+    assert _client._registry() == ["catalogo.json"]
+    condepe.condepe_cache_clear()
+    d = condepe.condepe_cache_dir()
+    assert not (d / "catalogo.json").exists() and (d / VERSION).exists()
 
 
 @responses.activate
@@ -224,11 +228,24 @@ def test_cite_does_not_invent_the_version():
 def test_ibge_mesh_is_only_cached_when_it_has_the_185_municipalities():
     from condepe.geo import _conferir_malha_ibge
 
-    for ruim in (
+    quadrado = {"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 0]]]}
+
+    def colecao(cods, geometria=True):
+        feicoes = [
+            {"properties": {"codarea": c}, "geometry": quadrado if geometria else None}
+            for c in cods
+        ]
+        return json.dumps({"type": "FeatureCollection", "features": feicoes}).encode()
+
+    cods = list(condepe.condepe_regions(offline=True)["cd_municipio_ibge"])
+    _conferir_malha_ibge(colecao(cods))
+    ruins = (
         b"<html>erro</html>",
-        json.dumps({"type": "FeatureCollection", "features": []}).encode(),
-    ):
+        colecao([]),
+        colecao([f"26{i:05d}" for i in range(1, 186)]),  # 185 códigos inventados
+        colecao(cods, geometria=False),
+        colecao(cods[1:]),
+    )
+    for ruim in ruins:
         with pytest.raises(condepe.IntegrityError):
             _conferir_malha_ibge(ruim)
-    ok = {"features": [{"properties": {"codarea": f"26{i:05d}"}} for i in range(1, 186)]}
-    _conferir_malha_ibge(json.dumps(ok).encode())

@@ -8,6 +8,7 @@ oficiais.
 
 from __future__ import annotations
 
+import math
 import re
 import warnings
 from collections.abc import Iterable
@@ -205,7 +206,11 @@ def _check_years(years: object) -> list[int] | None:
         return None
     vals = [years] if isinstance(years, (int, float)) else _listar(years)
     ruim = not vals or any(
-        isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or int(v) != v
+        isinstance(v, bool)
+        or not isinstance(v, (int, float))
+        or not math.isfinite(v)
+        or int(v) != v
+        or abs(v) > 9999
         for v in vals
     )
     if ruim:
@@ -331,11 +336,16 @@ def condepe_localities(refresh: bool = False) -> pd.DataFrame:
     return out
 
 
-def _has_geometry(ref: dict[str, Any]) -> bool:
-    """A referência tem geometria? (coluna ``geom`` declarada ou GeoJSON publicado)"""
+def _has_geometry(ref: dict[str, Any]) -> bool | None:
+    """A referência tem geometria? (coluna ``geom`` declarada ou GeoJSON publicado)
+
+    ``None`` quando o catálogo não descreve as colunas: aí só o arquivo diz.
+    """
     colunas = {c.get("nome") for c in ref.get("colunas") or []}
     formatos = {a.get("formato") for a in ref.get("arquivos") or []}
-    return "geom" in colunas or "geojson" in formatos
+    if "geom" in colunas or "geojson" in formatos:
+        return True
+    return False if colunas else None
 
 
 def check_id(id: object, arg: str = "id") -> str:
@@ -364,7 +374,8 @@ def condepe_references(refresh: bool = False) -> pd.DataFrame:
     -------
     pandas.DataFrame
         ``id``, ``descricao``, ``fonte_original``, ``linhas``, ``unidade``,
-        ``geometria`` (se há geometria) e ``formatos`` (os formatos
+        ``geometria`` (se há geometria; ausente quando o catálogo não
+        descreve as colunas da referência) e ``formatos`` (os formatos
         publicados, separados por vírgula). As com geometria são lidas com
         :func:`condepe_layer`; qualquer uma, com :func:`condepe_reference`.
     """
