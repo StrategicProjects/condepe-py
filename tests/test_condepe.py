@@ -208,7 +208,10 @@ def test_condepe_cite_pipe_ids_and_collection():
     assert cit.iloc[0] == df.attrs["citation"]
     filtrado = df[df["ano"] == 2025].copy()
     filtrado.attrs = {}  # como depois de operações que perdem os attrs
-    assert VERSION in condepe.condepe_cite(filtrado).iloc[0]
+    with pytest.warns(condepe.CondepeWarning):
+        sem = condepe.condepe_cite(filtrado).iloc[0]
+    assert "versão não registrada" in sem and VERSION not in sem
+    assert VERSION in condepe.condepe_cite(filtrado, version=VERSION).iloc[0]
     outro = df.assign(id_fonte="outra_fonte", fonte_original="INEP")
     assert len(condepe.condepe_cite(pd.concat([df, outro]))) == 2
     assert condepe.condepe_cite("sidra_populacao_estimada").equals(cit)

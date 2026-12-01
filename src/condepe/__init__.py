@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from ._client import (
     CondepeError,
+    CondepeWarning,
     HttpError,
     IntegrityError,
     set_timeout,
@@ -32,6 +33,8 @@ from .data import (
     condepe_data,
     condepe_indicators,
     condepe_localities,
+    condepe_reference,
+    condepe_references,
     condepe_series,
 )
 from .cite import condepe_cite
@@ -44,10 +47,11 @@ from .geo import (
     condepe_roads,
 )
 
-__version__ = "0.1.6"
+__version__ = "0.1.7"
 
 __all__ = [
     "CondepeError",
+    "CondepeWarning",
     "HttpError",
     "IntegrityError",
     "condepe_add_geometry",
@@ -61,6 +65,8 @@ __all__ = [
     "condepe_layer",
     "condepe_indicators",
     "condepe_localities",
+    "condepe_reference",
+    "condepe_references",
     "condepe_regions",
     "condepe_roads",
     "condepe_series",

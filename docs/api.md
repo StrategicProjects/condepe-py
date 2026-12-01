@@ -32,6 +32,10 @@
 
 ::: condepe.condepe_layer
 
+::: condepe.condepe_references
+
+::: condepe.condepe_reference
+
 ## Cache e configuração
 
 ::: condepe.condepe_cache_dir

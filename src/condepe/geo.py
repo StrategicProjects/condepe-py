@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 import pandas as pd
 
 from . import _client, _msg
+from .data import _has_geometry, check_id
 
 if TYPE_CHECKING:  # pragma: no cover
     import geopandas as gpd
@@ -148,9 +149,60 @@ def _sha256(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def _manifesto_malha(refresh: bool) -> dict[str, Any]:
+    """O manifesto da malha, do cache quando recente.
+
+    Como o catálogo: vale por 6 horas e, sem rede, a cópia em disco continua
+    valendo, qualquer que seja a idade — a edição que ela aponta é imutável.
+    """
+    path = _client.cache_dir() / "malha" / "manifest.json"
+    campos = ("versoes",)
+    if not refresh and _client.is_fresh(path):
+        m = _client.read_json(path, campos)
+        if m is not None:
+            return m
+    try:
+        raw = _client._get(f"{MALHA_URL}/manifest.json")
+    except _client.HttpError:
+        m = _client.read_json(path, campos)
+        if m is None:
+            raise
+        _msg.step(
+            f"Sem rede: usando a malha em cache (edição {m.get('corrente') or m.get('atual')})."
+        )
+        return m
+    try:
+        m = json.loads(raw)
+    except ValueError:
+        m = None
+    if not isinstance(m, dict) or "versoes" not in m:
+        raise _client.CondepeError("Formato inesperado do manifesto da malha (sem `versoes`).")
+    _client.register("malha")
+    _client.write_atomic(raw, path)
+    return m
+
+
+def _conferir_malha_ibge(raw: bytes) -> None:
+    """A resposta só entra no cache se for um GeoJSON com os 185 municípios de PE."""
+    try:
+        gj = json.loads(raw)
+        cods = [str(f["properties"]["codarea"]) for f in gj["features"]]
+    except (ValueError, KeyError, TypeError):
+        cods = []
+    if (
+        len(set(cods)) != 185
+        or len(cods) != 185
+        or any(not (c.isdigit() and len(c) == 7 and c.startswith("26")) for c in cods)
+    ):
+        raise _client.IntegrityError(
+            "A API de malhas do IBGE não devolveu os 185 municípios de Pernambuco; nada foi "
+            "gravado no cache. Tente de novo mais tarde ou use source='condepe'."
+        )
+
+
 def _malha_condepe(refresh: bool) -> gpd.GeoDataFrame:
     gpd = _gpd()
-    manifesto = json.loads(_client._get(f"{MALHA_URL}/manifest.json"))
+    manifesto = _manifesto_malha(refresh)
     # `corrente` é a edição padronizada (cd_municipio_ibge, nm_municipio); o
     # manifesto antigo só tem `atual`, com as colunas de origem (cod_munici).
     atual = manifesto.get("corrente") or manifesto["atual"]
@@ -158,15 +210,25 @@ def _malha_condepe(refresh: bool) -> gpd.GeoDataFrame:
     arq = next((f for f in (versao or {}).get("formatos", []) if f.get("tipo") == "geojson"), None)
     if arq is None:
         raise _client.CondepeError(f"O manifesto da malha não traz o GeoJSON da edição {atual}.")
+    # `edicao` e `arquivo` vêm do manifesto (rede) e viram caminho em disco.
+    _client.safe_rel(atual, "edition", single=True)
+    _client.safe_rel(arq["arquivo"], "file name", single=True)
     dest = _client.cache_dir() / "malha" / atual / arq["arquivo"]
-    if refresh or not dest.exists() or _sha256(dest.read_bytes()) != arq["sha256"]:
-        raw = _client._get(f"{MALHA_URL}/{atual}/{arq['arquivo']}")
-        if _sha256(raw) != arq["sha256"]:
-            raise _client.IntegrityError(
-                f"A malha {arq['arquivo']} não confere com o SHA-256 do manifesto."
-            )
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(raw)
+    em_cache = dest.exists() and _sha256(dest.read_bytes()) == arq["sha256"]
+    if refresh or not em_cache:
+        try:
+            raw = _client._get(f"{MALHA_URL}/{atual}/{arq['arquivo']}")
+        except _client.HttpError:
+            if not em_cache:
+                raise
+            raw = None  # com a malha conferida em disco, a falta de rede não é falha
+        if raw is not None:
+            if _sha256(raw) != arq["sha256"]:
+                raise _client.IntegrityError(
+                    f"A malha {arq['arquivo']} não confere com o SHA-256 do manifesto."
+                )
+            _client.register("malha")
+            _client.write_atomic(raw, dest)
     m = gpd.read_file(io.BytesIO(dest.read_bytes()))
     padronizada = "cd_municipio_ibge" in m.columns
     cd, nm = ("cd_municipio_ibge", "nm_municipio") if padronizada else ("cod_munici", "nom_munici")
@@ -194,9 +256,16 @@ def _malha_ibge(quality: str, refresh: bool) -> gpd.GeoDataFrame:
             f"{IBGE_MALHA_URL}?formato=application/vnd.geo%2Bjson"
             f"&intrarregiao=municipio&qualidade={quality}"
         )
-        raw = _client._get(url)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(raw)
+        try:
+            raw = _client._get(url)
+        except _client.HttpError:
+            if not dest.exists():
+                raise
+            raw = None
+        if raw is not None:
+            _conferir_malha_ibge(raw)
+            _client.register("malha")
+            _client.write_atomic(raw, dest)
     m = gpd.read_file(io.BytesIO(dest.read_bytes()))
     nomes = condepe_localities().set_index("cd_municipio_ibge")["nm_municipio"]
     cod = m["codarea"].astype(str)
@@ -211,9 +280,9 @@ def _malha_ibge(quality: str, refresh: bool) -> gpd.GeoDataFrame:
     return out
 
 
-def _dissolve(malha: gpd.GeoDataFrame, level: str) -> gpd.GeoDataFrame:
+def _dissolve(malha: gpd.GeoDataFrame, level: str, refresh: bool = False) -> gpd.GeoDataFrame:
     gpd = _gpd()
-    reg = condepe_regions(level).set_index("cd_municipio_ibge")["regiao"]
+    reg = condepe_regions(level, refresh=refresh).set_index("cd_municipio_ibge")["regiao"]
     m = malha.assign(regiao=malha["cd_municipio_ibge"].map(reg)).dropna(subset=["regiao"])
     geoms, nomes, n = [], [], []
     with warnings.catch_warnings():
@@ -244,7 +313,8 @@ def condepe_geometry(
     Duas origens: ``"condepe"`` (padrão), a Malha Municipal de Pernambuco
     publicada pela Condepe/Fidem em https://cf.pe.gov.br/dados, na edição
     corrente do manifesto (conferida pelo SHA-256 e guardada em cache; a
-    versão fica em ``.attrs["version"]``); ou ``"ibge"``, a API de malhas do
+    versão fica em ``.attrs["version"]``; o manifesto também fica em cache por
+    6 horas e, sem rede, vale a edição que já estiver em disco); ou ``"ibge"``, a API de malhas do
     IBGE na qualidade pedida. Com ``level``, os municípios são dissolvidos na
     regionalização pedida (veja :func:`condepe_regions`), com as mesmas divisas.
 
@@ -261,13 +331,22 @@ def condepe_geometry(
         Se ``False``, deixa de fora Fernando de Noronha (2605459), que fica a
         545 km da costa e espreme o continente nos mapas do estado.
     refresh:
-        Baixa de novo mesmo que haja cópia em cache.
+        Baixa de novo mesmo que haja cópia em cache (o manifesto, a malha e,
+        com ``level``, a tabela de regiões).
 
     Returns
     -------
     geopandas.GeoDataFrame
         ``cd_municipio_ibge``, ``nm_municipio`` e a geometria (WGS 84); com
         ``level``, ``regiao``, ``n_municipios`` e a geometria.
+
+    Notes
+    -----
+    A malha da Condepe/Fidem é planar: as divisas vêm de um único levantamento
+    e todos os polígonos são válidos nas operações planas, que são as do
+    geopandas/shapely. Em bibliotecas de geometria esférica (o ``s2`` do
+    ``sf``, no R), alguns polígonos (10 dos 185 na edição ``2025-v4``) não
+    passam na validação; ``make_valid()`` resolve.
 
     Examples
     --------
@@ -288,7 +367,7 @@ def condepe_geometry(
         malha.attrs = attrs
     if level == "municipio":
         return malha
-    return _dissolve(malha, level)
+    return _dissolve(malha, level, refresh=refresh)
 
 
 ROAD_TYPES = ("estaduais", "federais", "vicinais", "acessos")
@@ -374,6 +453,11 @@ def _geo_reference(id: str, refresh: bool, rotulo: str) -> gpd.GeoDataFrame:
             "as camadas com geometria entraram nos dados abertos em novembro de 2026 "
             "(tente refresh=True)."
         )
+    if not _has_geometry(ref or {}):
+        # recusada antes de qualquer download
+        raise _client.CondepeError(
+            f"{id!r} é uma tabela de referência sem geometria; leia com condepe_reference({id!r})."
+        )
     local = _client.cached_file(arq["caminho"], arq["sha256"], cat["versao"], refresh=refresh)
     r = gpd.read_parquet(local)
     r.attrs["version"] = cat["versao"]
@@ -430,9 +514,10 @@ def condepe_layer(id: str, refresh: bool = False) -> gpd.GeoDataFrame:
     abertos (``referencia/<id>.parquet``, GeoParquet listado no catálogo)
     como ``GeoDataFrame``: além das que têm função própria
     (:func:`condepe_roads`, :func:`condepe_hydrography`), as camadas
-    territoriais — ``"terras_indigenas"`` (FUNAI) e ``"up_perh"`` (Unidades
-    de Planejamento do PERH, APAC). A lista corrente está em
-    :func:`condepe_catalog` (``referencias``).
+    territoriais, como ``"terras_indigenas"`` (FUNAI) e ``"up_perh"``
+    (Unidades de Planejamento do PERH, APAC). A lista corrente, com a
+    indicação de quais têm geometria, está em :func:`condepe_references`; as
+    tabelas sem geometria são lidas com :func:`condepe_reference`.
 
     Parameters
     ----------
@@ -451,6 +536,7 @@ def condepe_layer(id: str, refresh: bool = False) -> gpd.GeoDataFrame:
     >>> tis = condepe_layer("terras_indigenas")              # doctest: +SKIP
     >>> tis[["nome", "etnia", "fase", "area_ha"]]            # doctest: +SKIP
     """
+    check_id(id)
     return _geo_reference(id, refresh, f"a camada {id!r}")
 
 

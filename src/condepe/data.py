@@ -8,6 +8,8 @@ oficiais.
 
 from __future__ import annotations
 
+import re
+import warnings
 from collections.abc import Iterable
 from typing import Any
 
@@ -25,9 +27,21 @@ CITATION = (
 )
 SOURCE_CITATION = (
     "{fonte_original}. Dados organizados pela Condepe/Fidem no Observatório de "
-    "Pernambuco (fonte {id_fonte}), versão {version}, "
+    "Pernambuco (fonte {id_fonte}), {version}, "
     "https://cf.pe.gov.br/observatorio/fontes/{id_fonte}."
 )
+
+
+def version_text(version: str | Iterable[str] | None) -> str:
+    """``"versão X"``, ``"versões X e Y"`` ou ``"versão não registrada"``."""
+    vs = [] if version is None else [version] if isinstance(version, str) else list(version)
+    vs = list(dict.fromkeys(str(v) for v in vs))
+    if not vs:
+        return "versão não registrada"
+    if len(vs) == 1:
+        return f"versão {vs[0]}"
+    return f"versões {', '.join(vs[:-1])} e {vs[-1]}"
+
 
 _CATALOG_COLUMNS = [
     "id_fonte",
@@ -113,7 +127,9 @@ def condepe_data(source: str, refresh: bool = False) -> pd.DataFrame:
     df.attrs["version"] = cat["versao"]
     df.attrs["source"] = source
     df.attrs["citation"] = SOURCE_CITATION.format(
-        fonte_original=entry.get("fonte_original", ""), id_fonte=source, version=cat["versao"]
+        fonte_original=entry.get("fonte_original", ""),
+        id_fonte=source,
+        version=version_text(cat["versao"]),
     )
     _msg.success(f"{source}: {len(df):,} observations (version {cat['versao']}).")
     return df
@@ -154,10 +170,54 @@ def condepe_indicators(source: str, refresh: bool = False) -> pd.DataFrame:
     return out
 
 
-def _as_list(x: str | Iterable[str] | None) -> list[str] | None:
-    if x is None:
+def _check_indicator(indicator: object) -> list[str]:
+    vals = [indicator] if isinstance(indicator, str) else _listar(indicator)
+    if not vals or any(not isinstance(v, str) or not v for v in vals):
+        raise ValueError(
+            "`indicator` must be one or more non-empty strings; see condepe_indicators() "
+            "for the values of `indicador_base`."
+        )
+    return vals  # type: ignore[return-value]
+
+
+def _check_code(code: object) -> list[str] | None:
+    """7 dígitos (município, ou ``2600000``) ou 2 dígitos (UF)."""
+    if code is None:
         return None
-    return [x] if isinstance(x, str) else [str(v) for v in x]
+    vals = [code] if isinstance(code, (str, int)) else _listar(code)
+    textos = [str(v) for v in vals]
+    ruim = not vals or any(
+        isinstance(v, bool) or not isinstance(v, (str, int)) or not re.fullmatch(r"\d{7}|\d{2}", t)
+        for v, t in zip(vals, textos)
+    )
+    if ruim:
+        raise ValueError(
+            "`code` must hold IBGE codes: 7 digits for a municipality, '26' for the State "
+            f"(got {textos[:5]}). Codes with 6 digits (DATASUS style) and names are not "
+            "accepted; see condepe_localities()."
+        )
+    return textos
+
+
+def _check_years(years: object) -> list[int] | None:
+    """Anos em números inteiros exatos."""
+    if years is None:
+        return None
+    vals = [years] if isinstance(years, (int, float)) else _listar(years)
+    ruim = not vals or any(
+        isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or int(v) != v
+        for v in vals
+    )
+    if ruim:
+        raise ValueError(f"`years` must be whole numbers, e.g. range(2020, 2026) (got {vals[:5]}).")
+    return [int(v) for v in vals]
+
+
+def _listar(x: object) -> list[Any]:
+    try:
+        return [v.item() if hasattr(v, "item") else v for v in x]  # type: ignore[union-attr]
+    except TypeError:
+        return [x]
 
 
 def condepe_series(
@@ -180,7 +240,8 @@ def condepe_series(
         Códigos IBGE: 7 dígitos para municípios, ``"26"`` para o Estado.
         ``None`` mantém todas as localidades.
     years:
-        Um ano ou uma coleção de anos; ``None`` mantém todos.
+        Um ano ou uma coleção de anos, em números inteiros; ``None`` mantém
+        todos.
     refresh:
         Baixa a fonte de novo mesmo que haja cópia conferida em cache.
 
@@ -188,27 +249,50 @@ def condepe_series(
     -------
     pandas.DataFrame
         As observações que atendem aos filtros, ordenadas por localidade, ano
-        e mês.
+        e mês. Filtro válido que não encontra observação devolve zero linhas
+        com um aviso (:class:`CondepeWarning`).
+
+    Raises
+    ------
+    ValueError
+        Argumento malformado (código com 6 dígitos, nome no lugar do código,
+        ano fracionário, indicador vazio) ou indicador que não existe na fonte.
+
+    Notes
+    -----
+    Códigos especiais: além dos 185 municípios (7 dígitos) e de ``"26"``
+    (Pernambuco), ``bcb_conjuntura`` traz ``"2600000"``, que não é um
+    município: é o **Brasil** como indicador nacional de referência (IPCA,
+    Selic, câmbio, IBC-Br). Quem seleciona Pernambuco com
+    ``cd_municipio_ibge.str.startswith("26")`` leva essas linhas junto.
     """
+    # Conferidos antes de qualquer download: filtro malformado não pode passar
+    # por "sem dados".
+    wanted = _check_indicator(indicator)
+    codes = _check_code(code)
+    ys = _check_years(years)
     df = condepe_data(source, refresh=refresh)
-    wanted = _as_list(indicator) or []
     missing = sorted(set(wanted) - set(df["indicador_base"].unique()))
     if missing:
         raise ValueError(
             f"Indicator(s) not in {source!r}: {missing}. See condepe_indicators({source!r})."
         )
     keep = df["indicador_base"].isin(wanted)
-    codes = _as_list(code)
     if codes is not None:
         keep &= df["cd_municipio_ibge"].isin(codes)
-    if years is not None:
-        ys = [years] if isinstance(years, int) else list(years)
+    if ys is not None:
         keep &= df["ano"].isin(ys)
     out = df[keep].sort_values(["cd_municipio_ibge", "ano", "mes"], na_position="first")
     out = out.reset_index(drop=True)
     out.attrs = dict(df.attrs)
     if out.empty:
-        _msg.step("No observations match these filters.")
+        # Aviso, e não mensagem: com set_verbose(False) a mensagem some.
+        warnings.warn(
+            f"No observations in {source!r} match these filters: the indicator exists, "
+            "but not for the requested `code`/`years`.",
+            _client.CondepeWarning,
+            stacklevel=2,
+        )
     return out
 
 
@@ -217,7 +301,9 @@ def condepe_localities(refresh: bool = False) -> pd.DataFrame:
 
     Tirados da fonte de estimativas de população, que cobre todos os
     municípios (Fernando de Noronha incluído); o Estado (``"26"``) vem
-    primeiro.
+    primeiro. O código ``"2600000"``, que aparece só em ``bcb_conjuntura``,
+    não está aqui de propósito: é o Brasil como indicador nacional de
+    referência (veja :func:`condepe_series`).
 
     Parameters
     ----------
@@ -243,3 +329,99 @@ def condepe_localities(refresh: bool = False) -> pd.DataFrame:
         )
     out.attrs = dict(df.attrs)
     return out
+
+
+def _has_geometry(ref: dict[str, Any]) -> bool:
+    """A referência tem geometria? (coluna ``geom`` declarada ou GeoJSON publicado)"""
+    colunas = {c.get("nome") for c in ref.get("colunas") or []}
+    formatos = {a.get("formato") for a in ref.get("arquivos") or []}
+    return "geom" in colunas or "geojson" in formatos
+
+
+def check_id(id: object, arg: str = "id") -> str:
+    if not isinstance(id, str) or not id:
+        raise ValueError(f"`{arg}` must be a single non-empty string; see condepe_references().")
+    return id
+
+
+def find_reference(cat: dict[str, Any], id: str) -> dict[str, Any] | None:
+    return next((r for r in cat.get("referencias") or [] if r.get("id") == id), None)
+
+
+def condepe_references(refresh: bool = False) -> pd.DataFrame:
+    """Tabelas de referência publicadas pelo Observatório.
+
+    As camadas geográficas (rodovias, hidrografia, terras indígenas, ...) e as
+    tabelas de apoio sem geometria, como a Classificação Brasileira de
+    Ocupações (``"cbo2002"``) e os dicionários dos cubos da RAIS.
+
+    Parameters
+    ----------
+    refresh:
+        Ignora o catálogo em cache e consulta o servidor.
+
+    Returns
+    -------
+    pandas.DataFrame
+        ``id``, ``descricao``, ``fonte_original``, ``linhas``, ``unidade``,
+        ``geometria`` (se há geometria) e ``formatos`` (os formatos
+        publicados, separados por vírgula). As com geometria são lidas com
+        :func:`condepe_layer`; qualquer uma, com :func:`condepe_reference`.
+    """
+    cat = _client.catalog_json(refresh=refresh)
+    df = pd.DataFrame(
+        [
+            {
+                "id": r.get("id"),
+                "descricao": r.get("descricao"),
+                "fonte_original": r.get("fonte_original"),
+                "linhas": r.get("linhas"),
+                "unidade": r.get("unidade"),
+                "geometria": _has_geometry(r),
+                "formatos": ", ".join(str(a.get("formato")) for a in r.get("arquivos") or []),
+            }
+            for r in cat.get("referencias") or []
+        ],
+        columns=["id", "descricao", "fonte_original", "linhas", "unidade", "geometria", "formatos"],
+    )
+    df.attrs["version"] = cat["versao"]
+    return df
+
+
+def condepe_reference(id: str, refresh: bool = False) -> pd.DataFrame:
+    """Uma tabela de referência, como ``DataFrame``.
+
+    Parameters
+    ----------
+    id:
+        Identificador da referência, como em ``condepe_references()["id"]``.
+    refresh:
+        Baixa de novo mesmo que haja cópia conferida em cache.
+
+    Returns
+    -------
+    pandas.DataFrame
+        As colunas publicadas, com ``.attrs["version"]``. Numa referência com
+        geometria vêm só os atributos, sem a coluna de geometria: para o
+        ``GeoDataFrame`` use :func:`condepe_layer`.
+
+    Examples
+    --------
+    >>> condepe_reference("cbo2002")                             # doctest: +SKIP
+    """
+    check_id(id)
+    cat = _client.catalog_json(refresh=refresh)
+    ref = find_reference(cat, id)
+    if ref is None:
+        raise ValueError(f"Unknown reference {id!r}. See condepe_references().")
+    arq = next((a for a in ref.get("arquivos") or [] if a.get("formato") == "parquet"), None)
+    if arq is None:
+        raise _client.CondepeError(f"Reference {id!r} has no Parquet file in the catalogue.")
+    local = _client.cached_file(arq["caminho"], arq["sha256"], cat["versao"], refresh=refresh)
+    tabela = pq.read_table(local)
+    if "geom" in tabela.column_names:
+        tabela = tabela.drop_columns(["geom"])
+        _msg.step(f"{id!r} tem geometria: condepe_layer({id!r}) devolve o GeoDataFrame.")
+    df = tabela.to_pandas()
+    df.attrs["version"] = cat["versao"]
+    return df

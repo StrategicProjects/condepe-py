@@ -84,7 +84,7 @@ def test_geometry_condepe_cache_and_noronha():
     n = len(responses.calls)
     sem = condepe.condepe_geometry(noronha=False)
     assert "2605459" not in set(sem["cd_municipio_ibge"])
-    assert len(responses.calls) == n + 1  # só o manifesto; o GeoJSON vem do cache
+    assert len(responses.calls) == n  # manifesto e GeoJSON vêm do cache
 
 
 @responses.activate
@@ -123,3 +123,22 @@ def test_add_geometry_by_code_and_region():
     assert r["valor"].tolist() == [3.0]
     with pytest.raises(ValueError):
         condepe.condepe_add_geometry(pd.DataFrame({"x": [1]}))
+
+
+@responses.activate
+def test_cached_mesh_works_offline(monkeypatch):
+    _servir()
+    m = condepe.condepe_geometry()
+    responses.reset()  # daqui em diante, sem rede: toda requisição falha
+    assert list(condepe.condepe_geometry()["cd_municipio_ibge"]) == list(m["cd_municipio_ibge"])
+    monkeypatch.setattr(_client, "_CATALOG_MAX_AGE", 0)  # manifesto vencido
+    off = condepe.condepe_geometry()
+    assert len(off) == 3 and off.attrs["version"] == "2025-v3"
+    assert len(condepe.condepe_geometry(refresh=True)) == 3
+    assert "malha" in _client._registry()
+
+
+@responses.activate
+def test_no_network_and_no_cached_mesh_is_an_http_error():
+    with pytest.raises(condepe.HttpError):
+        condepe.condepe_geometry()

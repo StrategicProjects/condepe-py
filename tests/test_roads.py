@@ -57,6 +57,7 @@ def _servir(com_rodovias: bool = True) -> None:
         cat["referencias"] = [
             {
                 "id": id_,
+                "colunas": [{"nome": "codigo_sre"}, {"nome": "geom"}],
                 "arquivos": [
                     {
                         "caminho": f"referencia/{id_}.parquet",

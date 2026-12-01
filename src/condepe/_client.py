@@ -13,7 +13,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -42,7 +44,13 @@ class HttpError(CondepeError):
 
 
 class IntegrityError(CondepeError):
-    """Um arquivo baixado não confere com o SHA-256 do catálogo."""
+    """Um arquivo baixado não confere com o SHA-256 do catálogo, ou o catálogo
+    traz um caminho que sairia da pasta de cache."""
+
+
+class CondepeWarning(UserWarning):
+    """Avisos do condepe: filtro sem observações, citação sem versão, pasta de
+    cache sem o registro do pacote."""
 
 
 def set_timeout(seconds: float = 60.0) -> None:
@@ -69,15 +77,155 @@ def cache_dir() -> Path:
     return Path(os.environ.get("CONDEPE_CACHE_DIR") or user_cache_dir("condepe"))
 
 
+# O pacote só apaga o que ele mesmo criou. `.condepe-cache` lista, um por
+# linha, os itens de primeiro nível que ele gravou na pasta (`catalogo.json`,
+# a pasta de cada versão, `malha`): a pasta pode ter outros conteúdos.
+_MARKER = ".condepe-cache"
+_COMPONENT = re.compile(r"^(?!\.{1,2}$)[^/\\\x00-\x1f]+$")
+
+
+def _is_component(name: object) -> bool:
+    """Serve de componente de caminho? (sem separador, ``.``/``..``, vazio)"""
+    return (
+        isinstance(name, str)
+        and bool(_COMPONENT.match(name))
+        and not name.startswith("~")
+        and not re.match(r"^[A-Za-z]:", name)
+    )
+
+
+def safe_rel(path: object, what: str = "path", single: bool = False) -> str:
+    """Recusa caminho que sairia da pasta de cache.
+
+    ``versao``, ``caminho``, ``edicao`` e ``arquivo`` vêm do catálogo e do
+    manifesto (JSON baixado da rede) e viram caminhos em disco e endereços.
+    Cada componente é conferido antes de qualquer requisição ou escrita.
+    """
+    partes = path.split("/") if isinstance(path, str) else []
+    ok = bool(partes) and all(_is_component(p) for p in partes) and (not single or len(partes) == 1)
+    if not ok:
+        raise IntegrityError(
+            f"Unsafe {what} in the published metadata: {path!r}. Nothing was written; "
+            "the catalogue or manifest may be corrupted."
+        )
+    return path  # type: ignore[return-value]
+
+
+def _registry(root: Path | None = None) -> list[str] | None:
+    """Os itens registrados; ``None`` se a pasta não tem o registro."""
+    arq = (root or cache_dir()) / _MARKER
+    try:
+        linhas = arq.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    return list(dict.fromkeys(ln for ln in linhas if ln and not ln.startswith("#")))
+
+
+def _write_registry(root: Path, itens: list[str]) -> None:
+    cab = (
+        "# Cache do pacote condepe (Python). Itens criados pelo pacote nesta pasta, um por linha;\n"
+        "# só eles são apagados por condepe_cache_clear() e pela limpeza de versões antigas.\n"
+    )
+    corpo = "".join(f"{i}\n" for i in dict.fromkeys(itens))
+    write_atomic((cab + corpo).encode("utf-8"), root / _MARKER)
+
+
+def _adopt(root: Path) -> list[str] | None:
+    """Cache de uma versão anterior do pacote, sem registro.
+
+    Na pasta padrão, que é só do pacote, tudo o que está lá é adotado. Numa
+    pasta escolhida pelo usuário nada é adotado às cegas: os itens entram no
+    registro à medida que o pacote os usa.
+    """
+    if root.resolve() != Path(user_cache_dir("condepe")).resolve() or not root.exists():
+        return None
+    itens = [p.name for p in root.iterdir() if p.name != _MARKER]
+    _write_registry(root, itens)
+    return itens
+
+
+def register(name: str) -> None:
+    """Registra um item de primeiro nível como criado pelo pacote."""
+    root = cache_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    atuais = _registry(root)
+    if atuais is None:
+        atuais = _adopt(root) or []
+    if name not in atuais:
+        _write_registry(root, [*atuais, name])
+
+
+def write_atomic(raw: bytes, dest: Path) -> None:
+    """Grava num temporário de nome único na mesma pasta e troca pelo destino."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".condepe-tmp-", dir=dest.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+        os.replace(tmp, dest)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def read_json(path: Path, campos: tuple[str, ...]) -> dict[str, Any] | None:
+    """Um JSON do cache; ausente, truncado ou sem os campos esperados vale ``None``."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or any(c not in data for c in campos):
+        return None
+    return data
+
+
+def is_fresh(path: Path) -> bool:
+    """O arquivo existe e tem menos que o prazo do catálogo (6 horas)?"""
+    try:
+        return time.time() - path.stat().st_mtime < _CATALOG_MAX_AGE
+    except OSError:
+        return False
+
+
 def clear_cache() -> Path:
-    """Apaga todo o cache e devolve a pasta."""
+    """Apaga o cache do pacote e devolve a pasta.
+
+    Só o que o pacote criou é apagado (o registro fica em ``.condepe-cache``);
+    outros arquivos e subpastas que estejam na mesma pasta não são tocados.
+    Numa pasta sem o registro, avisa e não apaga nada.
+    """
+    import warnings
+
     d = cache_dir()
-    if d.exists():
-        shutil.rmtree(d)
-        _msg.success(f"Cleared condepe cache at {d}.")
-    else:
+    if not d.exists():
         _msg.inform(f"No condepe cache found at {d}.")
+        return d
+    registro = _registry(d)
+    if registro is None:
+        registro = _adopt(d)
+    if registro is None:
+        warnings.warn(
+            f"{d} não tem o registro do cache do condepe ({_MARKER}); nada foi apagado: "
+            "o pacote só remove o que ele mesmo criou.",
+            CondepeWarning,
+            stacklevel=2,
+        )
+        return d
+    for nome in registro:
+        if _is_component(nome):
+            _remove(d / nome)
+    (d / _MARKER).unlink(missing_ok=True)
+    if not any(d.iterdir()):  # a pasta só sai se ficou vazia: o resto não é do pacote
+        d.rmdir()
+    _msg.success(f"Cleared condepe cache at {d}.")
     return d
+
+
+def _remove(p: Path) -> None:
+    if p.is_dir() and not p.is_symlink():
+        shutil.rmtree(p, ignore_errors=True)
+    else:
+        p.unlink(missing_ok=True)
 
 
 def _get(url: str) -> bytes:
@@ -136,29 +284,40 @@ def fetch(path: str, version: str | None = None) -> bytes:
 def catalog_json(refresh: bool = False) -> dict[str, Any]:
     """The published catalogue, from the disk cache when recent enough."""
     path = cache_dir() / "catalogo.json"
-    if not refresh and path.exists() and time.time() - path.stat().st_mtime < _CATALOG_MAX_AGE:
-        return json.loads(path.read_text(encoding="utf-8"))
+    campos = ("versao", "fontes")
+    if not refresh and is_fresh(path):
+        # Um catálogo truncado no cache vale como ausente: é baixado de novo.
+        cached = read_json(path, campos)
+        if cached is not None:
+            return cached
     try:
         raw = fetch("catalogo.json")
     except HttpError:
         # A stale catalogue is better than none: the files it lists are
         # immutable per version and stay valid in the cache.
-        if path.exists():
+        cached = read_json(path, campos)
+        if cached is not None:
             _msg.step("Using the cached catalogue; the Observatory could not be reached.")
-            return json.loads(path.read_text(encoding="utf-8"))
+            return cached
         raise
-    data = json.loads(raw)
-    if "versao" not in data or "fontes" not in data:
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or "versao" not in data or "fontes" not in data:
         raise CondepeError("Unexpected catalogue format (no `versao`/`fontes`).")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(raw)
+    register("catalogo.json")
+    write_atomic(raw, path)
     return data
 
 
 def cached_file(path: str, sha256: str, version: str, refresh: bool = False) -> Path:
     """Path to a verified local copy of a catalogue file, downloading if needed."""
+    safe_rel(version, "version", single=True)
+    safe_rel(path, "file path")
     dest = cache_dir() / version / path
     if not refresh and dest.exists() and _sha256(dest.read_bytes()) == sha256:
+        register(version)
         return dest
     raw = fetch(path)
     got = _sha256(raw)
@@ -176,10 +335,8 @@ def cached_file(path: str, sha256: str, version: str, refresh: bool = False) -> 
             "The publication may be in progress; try again in a few minutes, "
             "or pass refresh=True to re-read the catalogue."
         )
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(dest.suffix + ".tmp")
-    tmp.write_bytes(raw)
-    tmp.replace(dest)
+    register(version)
+    write_atomic(raw, dest)
     _prune_old_versions(version)
     return dest
 
@@ -190,9 +347,13 @@ def _prune_old_versions(keep: str) -> None:
     ``malha/`` holds the municipal meshes, versioned on their own.
     """
     root = cache_dir()
-    for child in root.iterdir():
-        if child.is_dir() and child.name not in (keep, "malha"):
-            shutil.rmtree(child, ignore_errors=True)
+    registro = _registry(root) or []
+    velhas = [n for n in registro if n not in (keep, "malha", "catalogo.json") and _is_component(n)]
+    if not velhas:
+        return
+    for nome in velhas:  # só o que o pacote registrou: a pasta pode ter outros conteúdos
+        _remove(root / nome)
+    _write_registry(root, [n for n in registro if n not in velhas])
 
 
 def _sha256(raw: bytes) -> str:
