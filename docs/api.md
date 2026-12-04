@@ -36,6 +36,8 @@
 
 ::: condepe.condepe_reference
 
+::: condepe.condepe_health_facilities
+
 ## Cache e configuração
 
 ::: condepe.condepe_cache_dir

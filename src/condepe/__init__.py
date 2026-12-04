@@ -33,6 +33,7 @@ from .data import (
     condepe_data,
     condepe_indicators,
     condepe_localities,
+    condepe_health_facilities,
     condepe_reference,
     condepe_references,
     condepe_series,
@@ -47,7 +48,7 @@ from .geo import (
     condepe_roads,
 )
 
-__version__ = "0.1.7"
+__version__ = "0.1.8"
 
 __all__ = [
     "CondepeError",
@@ -65,6 +66,7 @@ __all__ = [
     "condepe_layer",
     "condepe_indicators",
     "condepe_localities",
+    "condepe_health_facilities",
     "condepe_reference",
     "condepe_references",
     "condepe_regions",

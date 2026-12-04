@@ -436,3 +436,71 @@ def condepe_reference(id: str, refresh: bool = False) -> pd.DataFrame:
     df = tabela.to_pandas()
     df.attrs["version"] = cat["versao"]
     return df
+
+
+#: Identificador da tabela de estabelecimentos de saúde nos dados abertos.
+HEALTH_FACILITIES = "estabelecimentos_saude"
+
+
+def condepe_health_facilities(
+    code: str | Iterable[str] | None = None,
+    hospitals: bool = False,
+    active: bool = True,
+    refresh: bool = False,
+) -> pd.DataFrame:
+    """Estabelecimentos de saúde de Pernambuco, um por linha (cadastro do CNES).
+
+    A competência mais recente do Cadastro Nacional de Estabelecimentos de
+    Saúde: endereço, tipo, natureza jurídica, atendimento pelo SUS, leitos,
+    equipamentos, serviços, equipes, vínculos e coordenada. Telefone e
+    e-mail só existem para pessoa jurídica.
+
+    Parameters
+    ----------
+    code:
+        Código IBGE (7 dígitos) de um ou mais municípios. ``None`` traz todos.
+    hospitals:
+        ``True`` deixa só hospital geral, hospital especializado e
+        hospital/dia (coluna ``hospital``).
+    active:
+        ``True`` (padrão) deixa só os estabelecimentos ativos; ``False``
+        inclui os desativados.
+    refresh:
+        Baixa de novo mesmo que haja cópia conferida em cache.
+
+    Returns
+    -------
+    pandas.DataFrame
+        As colunas publicadas, descritas no catálogo dos dados abertos, com
+        ``.attrs["version"]``. ``latitude`` e ``longitude`` só devem ir para
+        mapa quando ``situacao_coordenada == "confere"``.
+
+    Examples
+    --------
+    >>> condepe_health_facilities(hospitals=True)                # doctest: +SKIP
+    >>> condepe_health_facilities(code="2611606", active=False)  # doctest: +SKIP
+    """
+    codes = _check_code(code)
+    for nome, valor in (("hospitals", hospitals), ("active", active)):
+        if not isinstance(valor, bool):
+            raise ValueError(f"`{nome}` must be True or False.")
+    try:
+        df = condepe_reference(HEALTH_FACILITIES, refresh=refresh)
+    except ValueError as e:
+        raise _client.CondepeError(
+            "A tabela de estabelecimentos de saúde não está na versão publicada dos dados."
+        ) from e
+    keep = pd.Series(True, index=df.index)
+    if codes is not None:
+        keep &= df["cd_municipio_ibge"].isin(codes)
+    if hospitals:
+        keep &= df["hospital"].astype(bool)
+    if active:
+        keep &= df["ativo"].astype(bool)
+    out = df.loc[keep].reset_index(drop=True)
+    out.attrs["version"] = df.attrs.get("version")
+    if codes is not None and out.empty:
+        warnings.warn(
+            "No health facility for the requested `code` with these filters.", stacklevel=2
+        )
+    return out

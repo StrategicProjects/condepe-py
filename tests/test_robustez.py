@@ -249,3 +249,57 @@ def test_ibge_mesh_is_only_cached_when_it_has_the_185_municipalities():
     for ruim in ruins:
         with pytest.raises(condepe.IntegrityError):
             _conferir_malha_ibge(ruim)
+
+
+@responses.activate
+def test_health_facilities_filters_by_municipality_hospital_and_status():
+    import io
+
+    buf = io.BytesIO()
+    pd.DataFrame(
+        {
+            "cnes": ["0000001", "0000002", "0000003", "0000004"],
+            "cd_municipio_ibge": ["2611606", "2611606", "2604106", "2604106"],
+            "hospital": [True, False, True, True],
+            "ativo": [True, True, True, False],
+        }
+    ).to_parquet(buf)
+    raw = buf.getvalue()
+    cat = _catalog()
+    cat["referencias"] = [
+        {
+            "id": "estabelecimentos_saude",
+            "colunas": [{"nome": "cnes"}],
+            "arquivos": [
+                {
+                    "caminho": "referencia/estabelecimentos_saude.parquet",
+                    "formato": "parquet",
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                }
+            ],
+        }
+    ]
+    responses.add(responses.GET, f"{CANON}/catalogo.json", json=cat)
+    responses.add(responses.GET, f"{CANON}/referencia/estabelecimentos_saude.parquet", body=raw)
+    todos = condepe.condepe_health_facilities()
+    assert list(todos["cnes"]) == ["0000001", "0000002", "0000003"]
+    assert todos.attrs["version"] == VERSION
+    assert len(condepe.condepe_health_facilities(active=False)) == 4
+    assert list(condepe.condepe_health_facilities(hospitals=True)["cnes"]) == [
+        "0000001",
+        "0000003",
+    ]
+    assert list(condepe.condepe_health_facilities(code="2604106")["cnes"]) == ["0000003"]
+    with pytest.warns(UserWarning):
+        assert condepe.condepe_health_facilities(code="2600054").empty
+    with pytest.raises(ValueError):
+        condepe.condepe_health_facilities(hospitals="sim")
+    with pytest.raises(ValueError):
+        condepe.condepe_health_facilities(code="261160")
+
+
+@responses.activate
+def test_health_facilities_absent_from_the_catalogue_says_so():
+    responses.add(responses.GET, f"{CANON}/catalogo.json", json=_catalog())
+    with pytest.raises(_client.CondepeError, match="estabelecimentos"):
+        condepe.condepe_health_facilities()
