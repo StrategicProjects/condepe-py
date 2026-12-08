@@ -14,7 +14,7 @@ import responses
 import condepe
 from condepe import _client
 
-from test_condepe import CANON, MIRROR, PARQUET, VERSION, _catalog, _servir
+from test_condepe import CANON, MIRROR, PARQUET, PATH, VERSION, _catalog, _servir
 
 MARCA = ".condepe-cache"
 
@@ -303,3 +303,60 @@ def test_health_facilities_absent_from_the_catalogue_says_so():
     responses.add(responses.GET, f"{CANON}/catalogo.json", json=_catalog())
     with pytest.raises(_client.CondepeError, match="estabelecimentos"):
         condepe.condepe_health_facilities()
+
+
+@responses.activate
+def test_add_labels_joins_the_display_name_by_source_and_indicator():
+    import io
+
+    buf = io.BytesIO()
+    pd.DataFrame(
+        {
+            "id_fonte": ["sidra_populacao_estimada", "outra_fonte"],
+            "indicador_base": ["Pop", "Pop"],
+            "nome": ["População residente estimada", "Outro nome"],
+            "codigo": ["93", None],
+            "medida": ["População", None],
+            "assunto": ["Estimativas", None],
+            "grupo": [None, None],
+            "chave_serie": ["pop", None],
+        }
+    ).to_parquet(buf)
+    raw = buf.getvalue()
+    cat = _catalog()
+    cat["referencias"] = [
+        {
+            "id": "indicadores",
+            "colunas": [{"nome": "indicador_base"}],
+            "arquivos": [
+                {
+                    "caminho": "referencia/indicadores.parquet",
+                    "formato": "parquet",
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                }
+            ],
+        }
+    ]
+    responses.add(responses.GET, f"{CANON}/catalogo.json", json=cat)
+    responses.add(responses.GET, f"{CANON}/{PATH}", body=PARQUET)
+    responses.add(responses.GET, f"{CANON}/referencia/indicadores.parquet", body=raw)
+    df = condepe.condepe_data("sidra_populacao_estimada")
+    out = condepe.condepe_add_labels(df)
+    assert len(out) == len(df)
+    assert set(out["nome"]) == {"População residente estimada"}
+    assert set(out["assunto_indicador"]) == {"Estimativas"}
+    assert set(out["assunto"]) == {"Demografia"}  # a coluna da fonte não é trocada
+    assert out.attrs["version"] == VERSION
+    assert "nome" not in df.columns  # a tabela de entrada não muda
+    ind = condepe.condepe_indicators("sidra_populacao_estimada")
+    assert list(condepe.condepe_add_labels(ind, source="sidra_populacao_estimada")["codigo"]) == [
+        "93"
+    ]
+    fora = condepe.condepe_add_labels(ind.assign(indicador_base="Não existe"), source="x")
+    assert list(fora["nome"]) == ["Não existe"]
+    with pytest.raises(ValueError, match="source"):
+        condepe.condepe_add_labels(ind)
+    with pytest.raises(ValueError, match="already"):
+        condepe.condepe_add_labels(out)
+    with pytest.raises(ValueError, match="indicador_base"):
+        condepe.condepe_add_labels(pd.DataFrame({"x": [1]}))

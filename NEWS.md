@@ -1,3 +1,25 @@
+# condepe 0.1.9
+
+* **`condepe_add_labels()`**: acrescenta a uma tabela de `condepe_data()`,
+  `condepe_series()` ou `condepe_indicators()` o nome de exibição de cada
+  indicador, o mesmo do portal do Observatório, e as colunas `codigo`,
+  `medida`, `assunto_indicador`, `grupo` e `chave_serie`. Serve para as
+  fontes em que o `indicador_base` é um código da origem (indicadores do
+  INEP, contas do Siconfi e do TCE-PE, quesitos da MUNIC). O
+  `indicador_base` não muda.
+* **Valores que mudaram nos dados** (a partir da versão
+  `2026-12-07_201118`): em `siope_indicadores`, o valor de cada ano fechado
+  passou a ser o do 6º bimestre, que é o resultado do exercício, e o do ano
+  corrente, o do último bimestre que o município entregou. Antes eram
+  publicados o 1º e o 2º bimestres. Quem baixou a série antes dessa versão
+  vai encontrar números diferentes.
+* **Fonte e séries novas** (versão `2026-12-07_233951`):
+  `sidra_censo_2022_quilombolas` (população quilombola do Censo 2022), preço
+  médio do leite pago ao produtor em `sidra_leite`, óbitos por local de
+  ocorrência em `sidra_registro_civil_obitos`, total anual em
+  `porto_suape_carga` e a área do município coberta por unidades de
+  conservação em `mma_cnuc`.
+
 # condepe 0.1.8
 
 * **`condepe_health_facilities()`**: os estabelecimentos de saúde de

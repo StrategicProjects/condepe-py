@@ -438,6 +438,76 @@ def condepe_reference(id: str, refresh: bool = False) -> pd.DataFrame:
     return df
 
 
+#: Colunas que :func:`condepe_add_labels` acrescenta (a 4ª vem de ``assunto`` da referência).
+LABEL_COLUMNS = ("nome", "codigo", "medida", "assunto_indicador", "grupo", "chave_serie")
+
+
+def condepe_add_labels(
+    data: pd.DataFrame, source: str | None = None, refresh: bool = False
+) -> pd.DataFrame:
+    """Acrescenta o nome de exibição de cada indicador.
+
+    Em várias fontes o ``indicador_base`` é um código da origem (conta
+    contábil, quesito, coluna de planilha do INEP). O nome de exibição, o
+    mesmo do portal do Observatório, diz o que ele é. Os nomes vêm da
+    referência ``"indicadores"`` dos dados abertos, ligada por ``id_fonte`` e
+    ``indicador_base``; o ``indicador_base`` não muda.
+
+    Parameters
+    ----------
+    data:
+        Tabela com a coluna ``indicador_base``: a saída de
+        :func:`condepe_data`, :func:`condepe_series` ou
+        :func:`condepe_indicators`.
+    source:
+        Identificador da fonte. Só é preciso quando ``data`` não tem a coluna
+        ``id_fonte``, como a saída de :func:`condepe_indicators`.
+    refresh:
+        Baixa a referência de novo mesmo que haja cópia conferida em cache.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Cópia de ``data`` com ``nome`` (igual ao ``indicador_base`` nas fontes
+        sem regra própria e nos indicadores fora da referência), ``codigo``,
+        ``medida``, ``assunto_indicador``, ``grupo`` e ``chave_serie`` (igual
+        nas séries que o portal mostra juntas).
+
+    Examples
+    --------
+    >>> ind = condepe_indicators("inep_esforco_docente")        # doctest: +SKIP
+    >>> condepe_add_labels(ind, source="inep_esforco_docente")  # doctest: +SKIP
+    """
+    if not isinstance(data, pd.DataFrame) or "indicador_base" not in data.columns:
+        raise ValueError("`data` must be a DataFrame with the column `indicador_base`.")
+    if source is None:
+        if "id_fonte" not in data.columns:
+            raise ValueError("`data` has no `id_fonte` column: pass the source id in `source`.")
+        fonte = data["id_fonte"].astype(str)
+    else:
+        check_id(source, "source")
+        fonte = pd.Series(source, index=data.index)
+    repetidas = [c for c in LABEL_COLUMNS if c in data.columns]
+    if repetidas:
+        raise ValueError(f"`data` already has {repetidas}: labels were added before.")
+    ref = condepe_reference("indicadores", refresh=refresh).rename(
+        columns={"assunto": "assunto_indicador"}
+    )
+    for coluna in LABEL_COLUMNS:
+        if coluna not in ref.columns:
+            ref[coluna] = None
+    ref = ref.drop_duplicates(["id_fonte", "indicador_base"]).set_index(
+        ["id_fonte", "indicador_base"]
+    )
+    chaves = pd.MultiIndex.from_arrays([fonte, data["indicador_base"].astype(str)])
+    out = data.copy()
+    for coluna in LABEL_COLUMNS:
+        out[coluna] = ref[coluna].reindex(chaves).to_numpy()
+    out["nome"] = out["nome"].where(out["nome"].notna(), out["indicador_base"])
+    out.attrs = dict(data.attrs)
+    return out
+
+
 #: Identificador da tabela de estabelecimentos de saúde nos dados abertos.
 HEALTH_FACILITIES = "estabelecimentos_saude"
 

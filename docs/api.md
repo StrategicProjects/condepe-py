@@ -38,6 +38,8 @@
 
 ::: condepe.condepe_health_facilities
 
+::: condepe.condepe_add_labels
+
 ## Cache e configuração
 
 ::: condepe.condepe_cache_dir
