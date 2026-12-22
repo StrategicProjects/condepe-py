@@ -1,3 +1,15 @@
+# condepe (versão em desenvolvimento)
+
+* **Dados que mudaram** (a partir da versão `2026-12-22_150632`): no cadastro
+  de estabelecimentos de saúde (`condepe_health_facilities()` e a referência
+  `estabelecimentos_saude`), `telefone` e `email` só vêm preenchidos nos
+  estabelecimentos de órgãos públicos; antes vinham em toda pessoa jurídica.
+  O consultório de pessoa física vem sem `nome_fantasia` e sem
+  `razao_social`, e a empresa individual vem sem `razao_social`: são nomes
+  de pessoas. As colunas continuam as mesmas. Quem guardou uma versão
+  anterior do cadastro deve baixá-la de novo (`refresh=True`) e apagar a
+  cópia antiga.
+
 # condepe 0.1.9
 
 * **`condepe_add_labels()`**: acrescenta a uma tabela de `condepe_data()`,

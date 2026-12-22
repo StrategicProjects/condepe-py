@@ -522,8 +522,13 @@ def condepe_health_facilities(
 
     A competência mais recente do Cadastro Nacional de Estabelecimentos de
     Saúde: endereço, tipo, natureza jurídica, atendimento pelo SUS, leitos,
-    equipamentos, serviços, equipes, vínculos e coordenada. Telefone e
-    e-mail só existem para pessoa jurídica.
+    equipamentos, serviços, equipes, vínculos e coordenada.
+
+    Telefone e e-mail só vêm preenchidos nos estabelecimentos de órgãos
+    públicos. Nome de pessoa não é publicado: o consultório de pessoa
+    física vem sem ``nome_fantasia`` e sem ``razao_social``, e a empresa
+    individual vem sem ``razao_social``. Vale a partir da versão
+    ``2026-12-22_150632`` dos dados.
 
     Parameters
     ----------
